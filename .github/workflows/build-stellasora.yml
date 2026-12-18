@@ -76,11 +76,34 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: gradle
+      - name: Maven Central 走 Google 镜像
+        # repo.maven.apache.org（插件仓库也会转到它）对 GitHub runner 的共享 IP 常回 429；
+        # Google 的官方镜像内容相同、不限流。只排在最前面，找不到的仍回落到原来的仓库
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/maven-mirror.gradle <<'EOF'
+          def MIRROR = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def prepend = { repos ->
+              def mirror = repos.maven { name = 'MavenCentralMirror'; url = MIRROR }
+              repos.remove(mirror)
+              repos.addFirst(mirror)
+          }
+          settingsEvaluated { settings ->
+              def repos = settings.pluginManagement.repositories
+              if (repos.isEmpty()) repos.gradlePluginPortal()
+              prepend(repos)
+          }
+          allprojects {
+              prepend(buildscript.repositories)
+              prepend(repositories)
+          }
+          EOF
+
       - name: 构建 Jar
         working-directory: nebula
         run: |
           chmod +x ./gradlew
-          ./gradlew jar
+          ./gradlew jar --no-daemon
           test -f Nebula.jar || { echo "::error::Nebula.jar 构建失败"; exit 1; }
 
       - name: 拼资源包 + 打包
@@ -119,7 +142,7 @@ jobs:
           gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName \
             --jq '.[].tagName | select(startswith("stellasora-"))' \
             | while read -r t; do
-                if [ -n "$t" ] && [ "$t" != "$TAG" ]; then gh release delete "$t" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes; fi
+                if [ -n "$t" ] && [ "$t" != "$TAG" ]; then gh release delete "$t" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || echo "::warning::清理旧发布 $t 失败（标签可能已被删掉），跳过"; fi
               done
 
       - name: 上传 R2 + 索引

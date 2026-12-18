@@ -116,7 +116,7 @@ jobs:
           gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName \
             --jq '.[].tagName | select(startswith("arknights-"))' \
             | while read -r t; do
-                if [ -n "$t" ] && [ "$t" != "$TAG" ]; then gh release delete "$t" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes; fi
+                if [ -n "$t" ] && [ "$t" != "$TAG" ]; then gh release delete "$t" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || echo "::warning::清理旧发布 $t 失败（标签可能已被删掉），跳过"; fi
               done
 
       - name: 上传 R2 + latest.json
