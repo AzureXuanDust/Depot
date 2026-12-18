@@ -82,10 +82,10 @@ jobs:
         run: |
           set -euo pipefail
           out=bin/publish/ascnet-windows
-          # 本机的 Configs/config.json（数据库、存档路径、个人开关）不随更新覆盖
-          rm -f "$out/Configs/config.json" "$out/appsettings.Development.json"
+          # 只打服务端本体；Configs / table / regions / Data 等数据文件手动更新，不随工作流发布
+          test -f "$out/AscNet.exe"
           mkdir -p release-packages
-          tar -czf "release-packages/AscNet-${RELEASE_VERSION}-windows-x86_64.tar.gz" -C "$out" .
+          tar -czf "release-packages/AscNet-${RELEASE_VERSION}-windows-x86_64.tar.gz" -C "$out" AscNet.exe
           ls -al release-packages/
 
       - name: 发布到 Depot Release
