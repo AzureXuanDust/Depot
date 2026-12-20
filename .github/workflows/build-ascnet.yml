@@ -87,7 +87,7 @@ jobs:
           test -f "$out/AscNet.exe"
           for d in Configs Data regions table; do test -d "$out/$d"; done
           mkdir -p release-packages
-          tar -czf "release-packages/AscNet-${RELEASE_VERSION}-windows-x86_64.tar.gz" -C "$out" AscNet.exe
+          tar -czf "release-packages/AscNet-${RELEASE_VERSION}.tar.gz" -C "$out" AscNet.exe
           (cd "$out" && zip -qrX "$GITHUB_WORKSPACE/release-packages/AscNet-data-${RELEASE_VERSION}.zip" \
             Configs Data regions table -x 'Configs/Notices/*' 'Configs/config.json')
           if unzip -Z1 "release-packages/AscNet-data-${RELEASE_VERSION}.zip" | grep -E '^Configs/(Notices/|config\.json$)'; then
@@ -130,7 +130,7 @@ jobs:
           }
           # 先传数据：latest.json 的 server_commit 决定下次是否跳过构建，最后写它
           publish "AscNet-data-${RELEASE_VERSION}.zip" application/zip data.json "AscNet-data-*.zip"
-          publish "AscNet-${RELEASE_VERSION}-windows-x86_64.tar.gz" application/gzip latest.json "AscNet-*.tar.gz"
+          publish "AscNet-${RELEASE_VERSION}.tar.gz" application/gzip latest.json "AscNet-*.tar.gz"
 
       - name: 检出 Depot 内置蓝奏上传器
         uses: actions/checkout@v7
