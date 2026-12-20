@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: 强制重建发布（即使上游未变）
+        description: 强制重建并发布服务端与数据（即使上游未变）
         type: boolean
         default: false
 
@@ -14,11 +14,15 @@ concurrency:
 
 env:
   SERVER_REPO: AzureXuanVerse/InfiniteLoop-P
+  INDEX_URL: https://upd.tianjg.com/AscNet
   DOTNET_CLI_TELEMETRY_OPTOUT: '1'
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: '1'
   NUGET_XMLDOC_MODE: skip
   NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
 
+# 服务端（AscNet-v*.tar.gz，只有 AscNet.exe）与数据（AscNet-data-v*.zip）各自判断、各自发布、各自版本：
+# 只改数据时不重发服务端，启动器也就不用重下 exe。数据表结构编译在 exe 里（按列值推断类型），
+# 所以「表结构变了」也算服务端变化，此时两个包一起发。
 jobs:
   check:
     runs-on: ubuntu-24.04
@@ -32,9 +36,10 @@ jobs:
         run: |
           server_commit=$(git ls-remote "https://x-access-token:${GH_PAT}@github.com/${SERVER_REPO}.git" HEAD | cut -f1)
           echo "server_commit=$server_commit" >> "$GITHUB_OUTPUT"
-          prev=$(curl -fsSL "https://upd.tianjg.com/AscNet/latest.json?t=$RANDOM" || echo '{}')
-          ps=$(echo "$prev" | grep -o '"server_commit":"[^"]*"' | cut -d'"' -f4)
-          if [ "${{ inputs.force }}" != "true" ] && [ -n "$server_commit" ] && [ "$server_commit" = "$ps" ]; then
+          ps=$(curl -fsSL "$INDEX_URL/latest.json?t=$RANDOM" | jq -r '.server_commit // empty' || true)
+          pd=$(curl -fsSL "$INDEX_URL/data.json?t=$RANDOM" | jq -r '.server_commit // empty' || true)
+          # 上次构建评估过这个提交（无论发了服务端还是数据）就跳过
+          if [ "${{ inputs.force }}" != "true" ] && [ -n "$server_commit" ] && { [ "$server_commit" = "$ps" ] || [ "$server_commit" = "$pd" ]; }; then
             echo "build=false" >> "$GITHUB_OUTPUT"
             echo "上游未变（server=$server_commit），跳过"
           else
@@ -49,6 +54,7 @@ jobs:
       contents: write
     env:
       SERVER_COMMIT: ${{ needs.check.outputs.server_commit }}
+      FORCE: ${{ inputs.force }}
       R2_BUCKET: tianjg-update
       R2_PREFIX: AscNet
       R2_ENDPOINT: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
@@ -61,17 +67,64 @@ jobs:
       - name: 版本号
         run: echo "RELEASE_VERSION=v$(TZ=Asia/Shanghai date +%Y.%m.%d-%H.%M)-$(echo "$SERVER_COMMIT" | cut -c1-7)" >> "$GITHUB_ENV"
 
-      - name: 检出服务端源码
+      - name: 检出服务端源码（完整提交图，按需取文件）
         uses: actions/checkout@v7
         with:
           repository: ${{ env.SERVER_REPO }}
           token: ${{ secrets.GH_PAT }}
           ref: ${{ needs.check.outputs.server_commit }}
+          fetch-depth: 0
+          filter: blob:none
+          path: src
       - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '8.0.x'
 
+      - name: 判定要发布哪些包
+        id: plan
+        working-directory: src
+        run: |
+          set -euo pipefail
+          curl -fsSL "$INDEX_URL/latest.json?t=$RANDOM" -o "$RUNNER_TEMP/prev-latest.json" || echo '{}' > "$RUNNER_TEMP/prev-latest.json"
+          curl -fsSL "$INDEX_URL/data.json?t=$RANDOM" -o "$RUNNER_TEMP/prev-data.json" || echo '{}' > "$RUNNER_TEMP/prev-data.json"
+          prev_server=$(jq -r '.server_commit // empty' "$RUNNER_TEMP/prev-latest.json")
+          prev_schema=$(jq -r '.schema_sha256 // empty' "$RUNNER_TEMP/prev-latest.json")
+          prev_data=$(jq -r '.server_commit // empty' "$RUNNER_TEMP/prev-data.json")
+          known() { [ -n "$1" ] && git cat-file -e "$1^{commit}" 2>/dev/null; }
+
+          # 表结构：只编译 AscNet.Common，对 AscNet.Table 生成的源码整体取哈希
+          gen="$RUNNER_TEMP/generated"
+          dotnet build AscNet.Common/AscNet.Common.csproj -c Release -nologo -v:q \
+            -p:EmitCompilerGeneratedFiles=true -p:CompilerGeneratedFilesOutputPath="$gen"
+          schema=$( cd "$gen" && find . -type f -name '*.g.cs' -path '*AscNet.Table*' | LC_ALL=C sort \
+            | xargs -d '\n' sha256sum | sha256sum | cut -d' ' -f1 )
+          test -n "$schema"
+          echo "SCHEMA_SHA256=$schema" >> "$GITHUB_ENV"
+
+          # 不进 exe 的路径：数据目录、文档、测试、启动器、脚本等；其余改动都算服务端变化（Resources/gm 编进 exe）
+          not_exe='^(Resources/(Configs|Data|regions|table)/|Docs/|AscNet\.(Test|Launcher|Patch|PcapParser)/|Android/|Mods/|Scripts/|\.github/|\.claude/|design/|[^/]+\.(md|py)$|flake\.(nix|lock)$|\.envrc$|\.gitignore$)'
+          server=false; data=false
+          if [ "$FORCE" = "true" ] || ! known "$prev_server"; then
+            server=true; echo "服务端：强制或没有上次记录"
+          else
+            code=$(git diff --name-only "$prev_server" HEAD | grep -vE "$not_exe" || true)
+            if [ -n "$code" ]; then server=true; echo "服务端：代码有变化"; echo "$code" | head -20; fi
+            if [ "$schema" != "$prev_schema" ]; then server=true; echo "服务端：表结构变化（$prev_schema → $schema）"; fi
+          fi
+          if [ "$FORCE" = "true" ] || ! known "$prev_data"; then
+            data=true; echo "数据：强制或没有上次记录"
+          else
+            changed=$(git diff --name-only "$prev_data" HEAD -- Resources/Configs Resources/Data Resources/regions Resources/table \
+              ':!Resources/Configs/Notices' ':!Resources/Configs/config.json')
+            if [ -n "$changed" ]; then data=true; echo "数据：有变化"; echo "$changed" | head -20; fi
+          fi
+          echo "server=$server" >> "$GITHUB_OUTPUT"
+          echo "data=$data" >> "$GITHUB_OUTPUT"
+          echo "### 本次发布：服务端 $server，数据 $data" >> "$GITHUB_STEP_SUMMARY"
+
       - name: 发布 Windows x64 单文件服务端
+        if: steps.plan.outputs.server == 'true'
+        working-directory: src
         run: >-
           dotnet publish AscNet/AscNet.csproj
           --configuration Release
@@ -79,73 +132,117 @@ jobs:
           -p:PublishDir=${{ github.workspace }}/bin/publish/ascnet-windows/
 
       - name: 打包
+        if: steps.plan.outputs.server == 'true' || steps.plan.outputs.data == 'true'
         run: |
           set -euo pipefail
-          out=bin/publish/ascnet-windows
-          # 服务端本体与数据分两个包、同一版本号：数据表结构编译在 exe 里，两者必须一起更新。
-          # 公告图（Configs/Notices）和用户配置 config.json 不进数据包，手动维护
-          test -f "$out/AscNet.exe"
-          for d in Configs Data regions table; do test -d "$out/$d"; done
-          mkdir -p release-packages
-          tar -czf "release-packages/AscNet-${RELEASE_VERSION}.tar.gz" -C "$out" AscNet.exe
-          (cd "$out" && zip -qrX "$GITHUB_WORKSPACE/release-packages/AscNet-data-${RELEASE_VERSION}.zip" \
-            Configs Data regions table -x 'Configs/Notices/*' 'Configs/config.json')
-          if unzip -Z1 "release-packages/AscNet-data-${RELEASE_VERSION}.zip" | grep -E '^Configs/(Notices/|config\.json$)'; then
-            echo "::error::数据包混入了公告图或 config.json"; exit 1
+          mkdir -p release-packages/server release-packages/data
+          if [ "${{ steps.plan.outputs.server }}" = "true" ]; then
+            out=bin/publish/ascnet-windows
+            test -f "$out/AscNet.exe"
+            tar -czf "release-packages/server/AscNet-${RELEASE_VERSION}.tar.gz" -C "$out" AscNet.exe
           fi
-          ls -al release-packages/
+          if [ "${{ steps.plan.outputs.data }}" = "true" ]; then
+            # 直接从仓库 Resources 打：公告图与用户配置 config.json 手动维护，日志 / 抓包等杂项同 csproj 排除
+            zip_path="$GITHUB_WORKSPACE/release-packages/data/AscNet-data-${RELEASE_VERSION}.zip"
+            (cd src/Resources && for d in Configs Data regions table; do test -d "$d"; done && zip -qrX "$zip_path" Configs Data regions table \
+              -x 'Configs/Notices/*' 'Configs/config.json' '*/.runtime/*' '*.DS_Store' '*.log' '*.LOG' '*/proxylog/*' \
+                 '*.pcap' '*.PCAP' '*.pcapng' '*.PCAPNG' '*.cap' '*.CAP' '*/bin/*' '*/Bin/*' '*/obj/*' '*/Obj/*')
+            if unzip -Z1 "$zip_path" | grep -E '^Configs/(Notices/|config\.json$)'; then
+              echo "::error::数据包混入了公告图或 config.json"; exit 1
+            fi
+          fi
+          ls -alR release-packages/
 
       - name: 发布到 Depot Release
+        if: steps.plan.outputs.server == 'true' || steps.plan.outputs.data == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           TAG="ascnet-${RELEASE_VERSION}"
           gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
-          gh release create "$TAG" \
-            release-packages/* \
+          gh release create "$TAG" release-packages/*/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "AscNet ${RELEASE_VERSION}" \
-            --notes "AscNet@${SERVER_COMMIT}"
-          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName \
-            --jq '.[].tagName | select(startswith("ascnet-"))' \
-            | while read -r t; do
-                if [ -n "$t" ] && [ "$t" != "$TAG" ]; then gh release delete "$t" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || echo "::warning::清理旧发布 $t 失败（标签可能已被删掉），跳过"; fi
-              done
+            --notes "AscNet@${SERVER_COMMIT}（服务端 ${{ steps.plan.outputs.server }}，数据 ${{ steps.plan.outputs.data }}）"
 
       - name: 上传 R2 + 索引
+        if: steps.plan.outputs.server == 'true' || steps.plan.outputs.data == 'true'
         run: |
           set -euo pipefail
           base="s3://${R2_BUCKET}/${R2_PREFIX}"
           tag="ascnet-${RELEASE_VERSION}"; ver="${RELEASE_VERSION#v}"
-          # publish <包名> <content-type> <索引名> <清理通配>：上传包、写索引、删旧包
+          # publish <目录> <包名> <content-type> <索引名> <清理通配> [额外 JSON 字段]：上传包、写索引、删同类旧包
           publish() {
-            local name=$1 type=$2 index=$3 old=$4 size sha
-            size=$(stat -c %s "release-packages/$name"); sha=$(sha256sum "release-packages/$name" | cut -d' ' -f1)
-            aws s3 cp "release-packages/$name" "$base/$name" --endpoint-url "$R2_ENDPOINT" --content-type "$type" --cache-control "public, max-age=31536000, immutable"
-            printf '{"version":"%s","tag":"%s","archive":"%s","size":%s,"sha256":"%s","server_commit":"%s"}\n' \
-              "$ver" "$tag" "$name" "$size" "$sha" "$SERVER_COMMIT" > "$index"
+            local dir=$1 name=$2 type=$3 index=$4 old=$5 extra=${6:-} size sha
+            size=$(stat -c %s "release-packages/$dir/$name"); sha=$(sha256sum "release-packages/$dir/$name" | cut -d' ' -f1)
+            aws s3 cp "release-packages/$dir/$name" "$base/$name" --endpoint-url "$R2_ENDPOINT" --content-type "$type" --cache-control "public, max-age=31536000, immutable"
+            printf '{"version":"%s","tag":"%s","archive":"%s","size":%s,"sha256":"%s","server_commit":"%s"%s}\n' \
+              "$ver" "$tag" "$name" "$size" "$sha" "$SERVER_COMMIT" "$extra" > "$index"
             aws s3 cp "$index" "$base/$index" --endpoint-url "$R2_ENDPOINT" --content-type application/json --cache-control "no-cache, max-age=30"
             aws s3 rm "$base/" --recursive --endpoint-url "$R2_ENDPOINT" --exclude "*" --include "$old" --exclude "$name"
           }
-          # 先传数据：latest.json 的 server_commit 决定下次是否跳过构建，最后写它
-          publish "AscNet-data-${RELEASE_VERSION}.zip" application/zip data.json "AscNet-data-*.zip"
-          publish "AscNet-${RELEASE_VERSION}.tar.gz" application/gzip latest.json "AscNet-*.tar.gz"
+          if [ "${{ steps.plan.outputs.data }}" = "true" ]; then
+            publish data "AscNet-data-${RELEASE_VERSION}.zip" application/zip data.json "AscNet-data-v*.zip"
+          else
+            cp "$RUNNER_TEMP/prev-data.json" data.json
+          fi
+          if [ "${{ steps.plan.outputs.server }}" = "true" ]; then
+            publish server "AscNet-${RELEASE_VERSION}.tar.gz" application/gzip latest.json "AscNet-v*.tar.gz" ",\"schema_sha256\":\"${SCHEMA_SHA256}\""
+          else
+            cp "$RUNNER_TEMP/prev-latest.json" latest.json
+          fi
+
+      - name: 清理旧 Release（保留服务端与数据当前各自所在的）
+        if: steps.plan.outputs.server == 'true' || steps.plan.outputs.data == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          keep=$(jq -r '.tag // empty' latest.json data.json | sort -u)
+          echo "保留: $keep"
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName \
+            --jq '.[].tagName | select(startswith("ascnet-"))' \
+            | while read -r t; do
+                if [ -n "$t" ] && ! grep -qxF "$t" <<< "$keep"; then
+                  gh release delete "$t" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || echo "::warning::清理旧发布 $t 失败（标签可能已被删掉），跳过"
+                fi
+              done
 
       - name: 检出 Depot 内置蓝奏上传器
+        if: steps.plan.outputs.server == 'true' || steps.plan.outputs.data == 'true'
         uses: actions/checkout@v7
         with:
           path: depot
           sparse-checkout: tools/lanzou-upload-linux-x86_64
           sparse-checkout-cone-mode: false
-      - name: 上传蓝奏云
-        # 蓝奏只是国内加速源，R2 / GitHub 已经传好：慢了或失败都不拖住、不判失败整次发布
+      # 蓝奏只是国内加速源，R2 / GitHub 已经传好：慢了或失败都不拖住、不判失败整次发布。
+      # 服务端与数据同在一个分享，各按前缀只清自己的旧包
+      - name: 上传蓝奏云（服务端）
+        if: steps.plan.outputs.server == 'true'
         timeout-minutes: 5
         continue-on-error: true
         env:
           LANZOU_YLOGIN: ${{ secrets.LANZOU_YLOGIN }}
           LANZOU_PHPDISK_INFO: ${{ secrets.LANZOU_PHPDISK_INFO }}
           PROJECT_NAME: AscNet
+          LANZOU_RELEASE_DIR: release-packages/server
+          LANZOU_CLEAR_FOLDER: 'false'
+          LANZOU_CLEAN_PREFIX: AscNet-v
+        run: |
+          chmod +x depot/tools/lanzou-upload-linux-x86_64
+          depot/tools/lanzou-upload-linux-x86_64
+      - name: 上传蓝奏云（数据）
+        if: steps.plan.outputs.data == 'true'
+        timeout-minutes: 5
+        continue-on-error: true
+        env:
+          LANZOU_YLOGIN: ${{ secrets.LANZOU_YLOGIN }}
+          LANZOU_PHPDISK_INFO: ${{ secrets.LANZOU_PHPDISK_INFO }}
+          PROJECT_NAME: AscNet
+          LANZOU_RELEASE_DIR: release-packages/data
+          LANZOU_CLEAR_FOLDER: 'false'
+          LANZOU_CLEAN_PREFIX: AscNet-data-
         run: |
           chmod +x depot/tools/lanzou-upload-linux-x86_64
           depot/tools/lanzou-upload-linux-x86_64
