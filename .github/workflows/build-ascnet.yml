@@ -82,10 +82,17 @@ jobs:
         run: |
           set -euo pipefail
           out=bin/publish/ascnet-windows
-          # 只打服务端本体；Configs / table / regions / Data 等数据文件手动更新，不随工作流发布
+          # 服务端本体与数据分两个包、同一版本号：数据表结构编译在 exe 里，两者必须一起更新。
+          # 公告图（Configs/Notices）和用户配置 config.json 不进数据包，手动维护
           test -f "$out/AscNet.exe"
+          for d in Configs Data regions table; do test -d "$out/$d"; done
           mkdir -p release-packages
           tar -czf "release-packages/AscNet-${RELEASE_VERSION}-windows-x86_64.tar.gz" -C "$out" AscNet.exe
+          (cd "$out" && zip -qrX "$GITHUB_WORKSPACE/release-packages/AscNet-data-${RELEASE_VERSION}.zip" \
+            Configs Data regions table -x 'Configs/Notices/*' 'Configs/config.json')
+          if unzip -Z1 "release-packages/AscNet-data-${RELEASE_VERSION}.zip" | grep -E '^Configs/(Notices/|config\.json$)'; then
+            echo "::error::数据包混入了公告图或 config.json"; exit 1
+          fi
           ls -al release-packages/
 
       - name: 发布到 Depot Release
@@ -96,7 +103,7 @@ jobs:
           TAG="ascnet-${RELEASE_VERSION}"
           gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
           gh release create "$TAG" \
-            release-packages/*.tar.gz \
+            release-packages/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "AscNet ${RELEASE_VERSION}" \
             --notes "AscNet@${SERVER_COMMIT}"
@@ -110,13 +117,20 @@ jobs:
         run: |
           set -euo pipefail
           base="s3://${R2_BUCKET}/${R2_PREFIX}"
-          name="AscNet-${RELEASE_VERSION}-windows-x86_64.tar.gz"; tag="ascnet-${RELEASE_VERSION}"; ver="${RELEASE_VERSION#v}"
-          size=$(stat -c %s "release-packages/$name"); sha=$(sha256sum "release-packages/$name" | cut -d' ' -f1)
-          aws s3 cp "release-packages/$name" "$base/$name" --endpoint-url "$R2_ENDPOINT" --content-type application/gzip --cache-control "public, max-age=31536000, immutable"
-          printf '{"version":"%s","tag":"%s","archive":"%s","size":%s,"sha256":"%s","server_commit":"%s"}\n' \
-            "$ver" "$tag" "$name" "$size" "$sha" "$SERVER_COMMIT" > latest.json
-          aws s3 cp latest.json "$base/latest.json" --endpoint-url "$R2_ENDPOINT" --content-type application/json --cache-control "no-cache, max-age=30"
-          aws s3 rm "$base/" --recursive --endpoint-url "$R2_ENDPOINT" --exclude "*" --include "AscNet-*.tar.gz" --exclude "$name"
+          tag="ascnet-${RELEASE_VERSION}"; ver="${RELEASE_VERSION#v}"
+          # publish <包名> <content-type> <索引名> <清理通配>：上传包、写索引、删旧包
+          publish() {
+            local name=$1 type=$2 index=$3 old=$4 size sha
+            size=$(stat -c %s "release-packages/$name"); sha=$(sha256sum "release-packages/$name" | cut -d' ' -f1)
+            aws s3 cp "release-packages/$name" "$base/$name" --endpoint-url "$R2_ENDPOINT" --content-type "$type" --cache-control "public, max-age=31536000, immutable"
+            printf '{"version":"%s","tag":"%s","archive":"%s","size":%s,"sha256":"%s","server_commit":"%s"}\n' \
+              "$ver" "$tag" "$name" "$size" "$sha" "$SERVER_COMMIT" > "$index"
+            aws s3 cp "$index" "$base/$index" --endpoint-url "$R2_ENDPOINT" --content-type application/json --cache-control "no-cache, max-age=30"
+            aws s3 rm "$base/" --recursive --endpoint-url "$R2_ENDPOINT" --exclude "*" --include "$old" --exclude "$name"
+          }
+          # 先传数据：latest.json 的 server_commit 决定下次是否跳过构建，最后写它
+          publish "AscNet-data-${RELEASE_VERSION}.zip" application/zip data.json "AscNet-data-*.zip"
+          publish "AscNet-${RELEASE_VERSION}-windows-x86_64.tar.gz" application/gzip latest.json "AscNet-*.tar.gz"
 
       - name: 检出 Depot 内置蓝奏上传器
         uses: actions/checkout@v7
