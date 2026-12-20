@@ -169,6 +169,9 @@ jobs:
           sparse-checkout: tools/lanzou-upload-linux-x86_64
           sparse-checkout-cone-mode: false
       - name: 上传蓝奏云
+        # 蓝奏只是国内加速源，R2 / GitHub 已经传好：慢了或失败都不拖住、不判失败整次发布
+        timeout-minutes: 5
+        continue-on-error: true
         shell: bash
         env:
           LANZOU_YLOGIN: ${{ secrets.LANZOU_YLOGIN }}
@@ -237,6 +240,9 @@ jobs:
           sparse-checkout: tools/lanzou-upload-linux-x86_64
           sparse-checkout-cone-mode: false
       - name: 上传蓝奏云
+        # 蓝奏只是国内加速源，R2 / GitHub 已经传好：慢了或失败都不拖住、不判失败整次发布
+        timeout-minutes: 5
+        continue-on-error: true
         env:
           LANZOU_YLOGIN: ${{ secrets.LANZOU_YLOGIN }}
           LANZOU_PHPDISK_INFO: ${{ secrets.LANZOU_PHPDISK_INFO }}
