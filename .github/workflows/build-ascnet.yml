@@ -102,7 +102,7 @@ jobs:
           echo "SCHEMA_SHA256=$schema" >> "$GITHUB_ENV"
 
           # 不进 exe 的路径：数据目录、文档、测试、启动器、脚本等；其余改动都算服务端变化（Resources/gm 编进 exe）
-          not_exe='^(Resources/(Configs|Data|regions|table)/|Docs/|AscNet\.(Test|Launcher|Patch|PcapParser)/|Android/|Mods/|Scripts/|\.github/|\.claude/|design/|[^/]+\.(md|py)$|flake\.(nix|lock)$|\.envrc$|\.gitignore$)'
+          not_exe='^(Resources/(Configs|Data|regions|table)/|Docs/|AscNet\.(Test|Launcher|Patch|PcapParser|P2P)/|Android/|Mods/|Scripts/|\.(github|claude|idea|impeccable)/|design/|[^/]+\.(md|MD|py|sh)$|flake\.(nix|lock)$|\.envrc$|\.gitignore$)'
           server=false; data=false
           if [ "$FORCE" = "true" ] || ! known "$prev_server"; then
             server=true; echo "服务端：强制或没有上次记录"
